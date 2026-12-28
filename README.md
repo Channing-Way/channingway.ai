@@ -6,21 +6,29 @@ This repository contains the public website source only. Product architecture, c
 
 Deployed via Cloudflare Workers Static Assets. Changes are reviewed through pull requests.
 
+## Wrangler version
+
+The [Deploy workflow](.github/workflows/cloudflare-deployment.yml) and the [build image](Dockerfile) install the same exact Wrangler version from [package.json](package.json) and [package-lock.json](package-lock.json). A floating `latest` could change the CLI between two deployments of the same commit. Keep the pin in one place so [Dependabot](.github/dependabot.yml) can propose updates monthly alongside its separate Docker and GitHub Actions checks.
+
+To upgrade, run `npm install --save-exact wrangler@X.Y.Z` with the reviewed version and commit both npm files. Pull requests changing the tooling run these checks without Cloudflare credentials.
+
+```sh
+npm ci --omit=dev --ignore-scripts
+./node_modules/.bin/wrangler deploy --env="" --dry-run
+./node_modules/.bin/wrangler deploy --env=staging --dry-run
+```
+
 ## Cloudflare Environments
 
-Production deploys from `main` with `wrangler deploy --env=""` and verifies `https://channingway.ai/`.
+A push to `main` deploys production and checks `https://channingway.ai/`. To rerun production manually, select `main` in the Deploy workflow and choose `production`. Both paths share the production queue.
 
-Staging deploys from the `staging` branch with `wrangler deploy --env staging`. Wrangler creates the staging Worker as `channingway-ai-staging`. Attach the custom domain `staging.channingway.ai` to that Worker in Cloudflare, then the GitHub workflow verifies `https://staging.channingway.ai/` before recording deployment status.
-
-After this workflow lands, create the `staging` branch from `main`; later pushes to `staging` run the staging deploy path.
-
-To rehearse a PR before production, update the `staging` branch with the reviewed PR changes, push `staging`, and wait for the Deploy workflow to pass. This is especially useful for GitHub Actions dependency bumps because the staging branch runs the workflow file and pinned action versions before they reach `main`.
+A push to `staging` deploys the `channingway-ai-staging` Worker and checks `https://staging.channingway.ai/`. Cloudflare Access can redirect the unauthenticated check to sign-in. If verification reports HTTP 302, review the Wrangler upload step and verify the site in an authenticated browser before promoting the change.
 
 Staging secrets are separate from production secrets. Set them per Cloudflare environment by name only, never in source:
 
 ```sh
-wrangler secret put DISCORD_WEBHOOK_URL --env staging
-wrangler secret put VEL_USER_ID --env staging
+./node_modules/.bin/wrangler secret put DISCORD_WEBHOOK_URL --env staging
+./node_modules/.bin/wrangler secret put VEL_USER_ID --env staging
 ```
 
 Commits may include agent attribution as provenance for the work performed.

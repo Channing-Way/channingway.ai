@@ -12,6 +12,7 @@ on:
       - ready_for_review
 
 permissions:
+  actions: read
   contents: read
   pull-requests: read
 
@@ -120,6 +121,7 @@ jobs:
                     commits(last: 1) {
                       nodes {
                         commit {
+                          oid
                           committedDate
                           pushedDate
                         }
@@ -135,8 +137,11 @@ jobs:
           event_action="$(jq -r '.action' "$GITHUB_EVENT_PATH")"
 
           if [ -z "$head_changed_at" ] && [ "$event_action" = "synchronize" ]; then
-            echo "::error::PR body must be reviewed and updated after the latest head push."
-            exit 1
+            # GitHub can omit pushedDate. The original synchronize run was
+            # created after that push and keeps its creation time on reruns.
+            head_oid="$(jq -er '.data.repository.pullRequest.commits.nodes[0].commit.oid' "$pr_metadata_file")"
+            head_changed_at="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" |
+              jq -er --arg sha "$head_oid" 'select(.event == "pull_request" and .head_sha == $sha) | .created_at | select(type == "string" and length > 0)')"
           fi
 
           if [ -z "$head_changed_at" ]; then

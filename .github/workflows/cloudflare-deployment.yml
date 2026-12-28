@@ -1,6 +1,13 @@
 name: Deploy
 
 on:
+  pull_request:
+    paths:
+      - '.github/workflows/cloudflare-deployment.yml'
+      - '.nvmrc'
+      - 'package.json'
+      - 'package-lock.json'
+      - 'wrangler.jsonc'
   push:
     branches:
       - main
@@ -17,45 +24,83 @@ on:
           - production
 
 permissions:
-  deployments: write
   contents: read
 
-concurrency:
-  group: deploy-${{ github.event_name == 'workflow_dispatch' && github.event.inputs.environment || github.ref_name }}
-  cancel-in-progress: false
-
 jobs:
-  deploy:
+  check-wrangler:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e  # v6.4.0
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
         with:
           node-version-file: '.nvmrc'
 
+      - name: Install locked Wrangler
+        run: npm ci --omit=dev --ignore-scripts
+
+      - name: Check the exact pin and bundle both targets
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: |
+          node -e 'require("node:assert/strict").equal(require("./package.json").dependencies.wrangler, require("./node_modules/wrangler/package.json").version)'
+          ./node_modules/.bin/wrangler deploy --env="" --dry-run
+          ./node_modules/.bin/wrangler deploy --env=staging --dry-run
+
+  deploy:
+    if: >-
+      github.event_name == 'push' ||
+      (github.event_name == 'workflow_dispatch' &&
+       (inputs.environment == 'staging' ||
+        (inputs.environment == 'production' && github.ref == 'refs/heads/main')))
+    permissions:
+      contents: read
+      deployments: write
+    concurrency:
+      group: deploy-${{ github.event_name == 'workflow_dispatch' && inputs.environment || (github.ref == 'refs/heads/main' && 'production' || 'staging') }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0  # v7.0.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020  # v7.0.0
+        with:
+          node-version-file: '.nvmrc'
+
+      - name: Install locked Wrangler
+        run: npm ci --omit=dev --ignore-scripts
+
       - name: Select deployment target
         id: target
+        env:
+          DISPATCH_ENVIRONMENT: ${{ inputs.environment }}
         run: |
-          event_name="${{ github.event_name }}"
-          ref_name="${{ github.ref_name }}"
-          dispatch_environment="${{ github.event.inputs.environment || '' }}"
-
-          if [ "$event_name" = "workflow_dispatch" ]; then
-            deploy_env="$dispatch_environment"
-          elif [ "$ref_name" = "main" ]; then
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            deploy_env="$DISPATCH_ENVIRONMENT"
+          elif [ "$GITHUB_REF_NAME" = "main" ]; then
             deploy_env="production"
-          elif [ "$ref_name" = "staging" ]; then
+          elif [ "$GITHUB_REF_NAME" = "staging" ]; then
             deploy_env="staging"
           else
-            echo "Unsupported deployment ref: $ref_name"
+            echo "Unsupported deployment ref: $GITHUB_REF_NAME"
             exit 1
           fi
 
           case "$deploy_env" in
             production)
+              if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+                echo "Production requires the main branch."
+                exit 1
+              fi
               echo "deploy_env=production" >> "$GITHUB_OUTPUT"
               echo "deployment_name=cloudflare-workers" >> "$GITHUB_OUTPUT"
               echo "site_url=https://channingway.ai/" >> "$GITHUB_OUTPUT"
@@ -71,33 +116,19 @@ jobs:
               ;;
           esac
 
-      - name: Extract commit subject + author for deploy message
-        id: msg
+      - name: Deploy to Cloudflare Workers
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DEPLOY_ENV: ${{ steps.target.outputs.deploy_env }}
         run: |
-          subject=$(git log -1 --pretty=%s | tr -d '"')
-          author=$(git log -1 --pretty=%an)
-          echo "subject=$subject" >> "$GITHUB_OUTPUT"
-          echo "author=$author" >> "$GITHUB_OUTPUT"
-
-      - name: Deploy to Cloudflare Workers production
-        if: steps.target.outputs.deploy_env == 'production'
-        id: deploy_production
-        uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0  # v4.0.0
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          wranglerVersion: 'latest'
-          command: deploy --env="" --message "${{ steps.msg.outputs.subject }} (by ${{ steps.msg.outputs.author }})"
-
-      - name: Deploy to Cloudflare Workers staging
-        if: steps.target.outputs.deploy_env == 'staging'
-        id: deploy_staging
-        uses: cloudflare/wrangler-action@ebbaa1584979971c8614a24965b4405ff95890e0  # v4.0.0
-        with:
-          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          wranglerVersion: 'latest'
-          command: deploy --env staging --message "${{ steps.msg.outputs.subject }} (by ${{ steps.msg.outputs.author }})"
+          case "$DEPLOY_ENV" in
+            production) wrangler_env="" ;;
+            staging) wrangler_env=staging ;;
+            *) exit 1 ;;
+          esac
+          message=$(git log -1 --pretty='%s (by %an)')
+          ./node_modules/.bin/wrangler deploy --env="$wrangler_env" --message "$message"
 
       - name: Wait for edge propagation
         run: sleep 30
@@ -142,7 +173,7 @@ jobs:
           deploy_payload=$(jq -n \
             --arg ref "$SHA" \
             --arg environment "$DEPLOYMENT_NAME" \
-            --arg description "Cloudflare Workers Static Assets ($DEPLOY_ENV) via wrangler-action" \
+            --arg description "Cloudflare Workers Static Assets ($DEPLOY_ENV) via Wrangler" \
             '{
               ref: $ref,
               environment: $environment,
